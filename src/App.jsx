@@ -1,87 +1,12 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect, useCallback } from "react";
+import { COLUMNS, STORAGE_KEY, THEME_STORAGE_KEY } from "./constants.js";
+import { getSavedTasks, normalizeTask } from "./utils.js";
+import Composer from "./components/Composer.jsx";
+import Toolbar from "./components/Toolbar.jsx";
+import Column from "./components/Column.jsx";
+import EditModal from "./components/EditModal.jsx";
 
-const STORAGE_KEY = "kanban-board-state-v1";
-
-const COLUMNS = [
-  { id: "backlog", title: "Backlog" },
-  { id: "in-progress", title: "In Progress" },
-  { id: "done", title: "Done" }
-];
-
-const INITIAL_TASKS = [
-  {
-    id: "task-1",
-    title: "Сверстать главный экран",
-    description: "Подготовить hero-блок и базовую сетку.",
-    status: "backlog",
-    priority: "high",
-    createdAt: Date.now() - 1000000
-  },
-  {
-    id: "task-2",
-    title: "Подключить drag-and-drop",
-    description: "Сделать перенос карточек по колонкам.",
-    status: "in-progress",
-    priority: "medium",
-    createdAt: Date.now() - 500000
-  },
-  {
-    id: "task-3",
-    title: "Сохранение в localStorage",
-    description: "Данные доски должны сохраняться после перезагрузки.",
-    status: "done",
-    priority: "low",
-    createdAt: Date.now() - 100000
-  }
-];
-
-const PRIORITY_OPTIONS = [
-  { id: "all", title: "Все приоритеты" },
-  { id: "high", title: "High" },
-  { id: "medium", title: "Medium" },
-  { id: "low", title: "Low" }
-];
-
-const PRIORITY_LABEL = {
-  high: "High",
-  medium: "Medium",
-  low: "Low"
-};
-
-function normalizeTask(task) {
-  return {
-    id: task.id,
-    title: String(task.title || "Без названия"),
-    description: String(task.description || ""),
-    status: task.status || "backlog",
-    priority: task.priority || "medium",
-    createdAt: task.createdAt || Date.now()
-  };
-}
-
-function getSavedTasks() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return INITIAL_TASKS;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return INITIAL_TASKS;
-    return parsed.map(normalizeTask);
-  } catch (_) {
-    return INITIAL_TASKS;
-  }
-}
-
-function getNextStatus(status) {
-  if (status === "backlog") return "in-progress";
-  if (status === "in-progress") return "done";
-  return "done";
-}
-
-function getPrevStatus(status) {
-  if (status === "done") return "in-progress";
-  if (status === "in-progress") return "backlog";
-  return "backlog";
-}
+const NEW_TASK_ANIMATION_MS = 500;
 
 function App() {
   const [tasks, setTasks] = useState(getSavedTasks);
@@ -91,6 +16,16 @@ function App() {
   const [query, setQuery] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("all");
   const [draggedId, setDraggedId] = useState(null);
+  const [dragOverColumnId, setDragOverColumnId] = useState(null);
+  const [editingTaskId, setEditingTaskId] = useState(null);
+  const [titleError, setTitleError] = useState("");
+  const [newTaskIds, setNewTaskIds] = useState(new Set());
+  const [theme, setTheme] = useState(() => localStorage.getItem(THEME_STORAGE_KEY) || "dark");
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  }, [theme]);
 
   const filteredTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -119,203 +54,190 @@ function App() {
     }, {});
   }, [tasks]);
 
-  function persist(nextTasks) {
+  const persist = useCallback((nextTasks) => {
     setTasks(nextTasks);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(nextTasks));
-  }
+  }, []);
 
-  function addTask(event) {
-    event.preventDefault();
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) return;
+  const addTask = useCallback(
+    (event) => {
+      event.preventDefault();
+      const trimmedTitle = title.trim();
+      if (!trimmedTitle) {
+        setTitleError("Введите название");
+        return;
+      }
+      setTitleError("");
+      const task = {
+        id: "task-" + Date.now(),
+        title: trimmedTitle,
+        description: description.trim(),
+        status: "backlog",
+        priority,
+        createdAt: Date.now()
+      };
+      persist([task, ...tasks]);
+      setTitle("");
+      setDescription("");
+      setPriority("medium");
+      setNewTaskIds((prev) => new Set(prev).add(task.id));
+      setTimeout(() => {
+        setNewTaskIds((prev) => {
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+      }, NEW_TASK_ANIMATION_MS);
+    },
+    [title, description, priority, tasks, persist]
+  );
 
-    const task = {
-      id: "task-" + Date.now(),
-      title: trimmedTitle,
-      description: description.trim(),
-      status: "backlog",
-      priority,
-      createdAt: Date.now()
-    };
+  const deleteTask = useCallback(
+    (taskId) => {
+      persist(tasks.filter((t) => t.id !== taskId));
+    },
+    [tasks, persist]
+  );
 
-    persist([task, ...tasks]);
-    setTitle("");
-    setDescription("");
-    setPriority("medium");
-  }
+  const saveEditedTask = useCallback(
+    (updatedTask) => {
+      const nextTasks = tasks.map((t) =>
+        t.id === updatedTask.id ? { ...t, title: updatedTask.title, description: updatedTask.description } : t
+      );
+      persist(nextTasks);
+      setEditingTaskId(null);
+    },
+    [tasks, persist]
+  );
 
-  function deleteTask(taskId) {
-    persist(tasks.filter((task) => task.id !== taskId));
-  }
+  const moveTask = useCallback(
+    (taskId, status) => {
+      const nextTasks = tasks.map((t) =>
+        t.id === taskId ? { ...t, status } : t
+      );
+      persist(nextTasks);
+    },
+    [tasks, persist]
+  );
 
-  function editTask(taskId) {
-    const current = tasks.find((task) => task.id === taskId);
-    if (!current) return;
-    const nextTitle = window.prompt("Новое название:", current.title);
-    if (nextTitle === null) return;
-    const nextDescription = window.prompt(
-      "Новое описание:",
-      current.description || ""
-    );
-    if (nextDescription === null) return;
+  const clearDone = useCallback(() => {
+    persist(tasks.filter((t) => t.status !== "done"));
+  }, [tasks, persist]);
 
-    const cleanTitle = nextTitle.trim();
-    if (!cleanTitle) return;
+  const onDragStart = useCallback((taskId) => setDraggedId(taskId), []);
+  const onDragOver = useCallback((columnId) => setDragOverColumnId(columnId), []);
+  const onDragLeave = useCallback(() => setDragOverColumnId(null), []);
+  const onDrop = useCallback(
+    (columnId) => {
+      if (!draggedId) return;
+      const nextTasks = tasks.map((t) =>
+        t.id === draggedId ? { ...t, status: columnId } : t
+      );
+      persist(nextTasks);
+      setDraggedId(null);
+      setDragOverColumnId(null);
+    },
+    [draggedId, tasks, persist]
+  );
 
-    const nextTasks = tasks.map((task) =>
-      task.id === taskId
-        ? {
-            ...task,
-            title: cleanTitle,
-            description: nextDescription.trim()
-          }
-        : task
-    );
-    persist(nextTasks);
-  }
+  const handleExport = useCallback(() => {
+    const json = JSON.stringify(tasks, null, 2);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kanban-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [tasks]);
 
-  function moveTask(taskId, status) {
-    const nextTasks = tasks.map((task) =>
-      task.id === taskId ? { ...task, status } : task
-    );
-    persist(nextTasks);
-  }
+  const handleImport = useCallback(
+    (file) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(reader.result);
+          if (!Array.isArray(data)) throw new Error("Not an array");
+          if (!window.confirm("Текущая доска будет заменена. Продолжить?")) return;
+          const normalized = data.map(normalizeTask);
+          persist(normalized);
+        } catch (_) {
+          alert("Не удалось загрузить файл. Проверьте формат JSON.");
+        }
+      };
+      reader.readAsText(file);
+    },
+    [persist]
+  );
 
-  function clearDone() {
-    persist(tasks.filter((task) => task.status !== "done"));
-  }
-
-  function onDragStart(taskId) {
-    setDraggedId(taskId);
-  }
-
-  function onDrop(columnId) {
-    if (!draggedId) return;
-    const nextTasks = tasks.map((task) =>
-      task.id === draggedId ? { ...task, status: columnId } : task
-    );
-    persist(nextTasks);
-    setDraggedId(null);
-  }
+  const editingTask = editingTaskId ? tasks.find((t) => t.id === editingTaskId) : null;
 
   return (
     <main className="page">
       <header className="topbar">
         <h1>Kanban Board</h1>
         <p>React + DnD + localStorage + фильтры и приоритеты</p>
+        <button
+          type="button"
+          className="theme-toggle"
+          onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+        >
+          {theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+        </button>
       </header>
 
-      <section className="composer">
-        <form onSubmit={addTask}>
-          <input
-            type="text"
-            placeholder="Название задачи"
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-          />
-          <input
-            type="text"
-            placeholder="Короткое описание"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-          <select
-            value={priority}
-            onChange={(event) => setPriority(event.target.value)}
-            aria-label="Приоритет"
-          >
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
-          <button type="submit">Добавить</button>
-        </form>
-      </section>
+      <Composer
+        title={title}
+        description={description}
+        priority={priority}
+        setTitle={setTitle}
+        setDescription={setDescription}
+        setPriority={setPriority}
+        onSubmit={addTask}
+        titleError={titleError}
+        onTitleChange={() => setTitleError("")}
+      />
 
-      <section className="toolbar">
-        <input
-          type="text"
-          placeholder="Поиск по задачам..."
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-        <div className="priority-filters">
-          {PRIORITY_OPTIONS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              className={priorityFilter === option.id ? "is-active" : ""}
-              onClick={() => setPriorityFilter(option.id)}
-            >
-              {option.title}
-            </button>
-          ))}
-        </div>
-        <button type="button" className="danger" onClick={clearDone}>
-          Очистить Done
-        </button>
-      </section>
+      <Toolbar
+        query={query}
+        setQuery={setQuery}
+        priorityFilter={priorityFilter}
+        setPriorityFilter={setPriorityFilter}
+        onClearDone={clearDone}
+        onExport={handleExport}
+        onImport={handleImport}
+        tasks={tasks}
+      />
 
       <section className="board">
         {COLUMNS.map((column) => (
-          <article
+          <Column
             key={column.id}
-            className="column"
-            onDragOver={(event) => event.preventDefault()}
-            onDrop={() => onDrop(column.id)}
-          >
-            <div className="column-head">
-              <h2>{column.title}</h2>
-              <span>
-                {grouped[column.id].length}/{groupedTotal[column.id]}
-              </span>
-            </div>
-
-            <div className="column-body">
-              {grouped[column.id].map((task) => (
-                <div
-                  key={task.id}
-                  className="task"
-                  draggable
-                  onDragStart={() => onDragStart(task.id)}
-                >
-                  <h3>{task.title}</h3>
-                  <div className={"priority-badge priority-" + task.priority}>
-                    {PRIORITY_LABEL[task.priority]}
-                  </div>
-                  {task.description ? <p>{task.description}</p> : null}
-                  <div className="task-actions">
-                    <button
-                      type="button"
-                      onClick={() => moveTask(task.id, getPrevStatus(task.status))}
-                      disabled={task.status === "backlog"}
-                    >
-                      ←
-                    </button>
-                    <button type="button" onClick={() => editTask(task.id)}>
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => moveTask(task.id, getNextStatus(task.status))}
-                      disabled={task.status === "done"}
-                    >
-                      →
-                    </button>
-                    <button
-                      type="button"
-                      className="delete"
-                      onClick={() => deleteTask(task.id)}
-                    >
-                      Удалить
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </article>
+            column={column}
+            tasks={grouped[column.id]}
+            groupedTotal={groupedTotal}
+            draggedId={draggedId}
+            dragOverColumnId={dragOverColumnId}
+            newTaskIds={newTaskIds}
+            onDragStart={onDragStart}
+            onDragOver={onDragOver}
+            onDragLeave={onDragLeave}
+            onDrop={onDrop}
+            onEdit={setEditingTaskId}
+            onDelete={deleteTask}
+            onMoveTask={moveTask}
+          />
         ))}
       </section>
+
+      {editingTask && (
+        <EditModal
+          task={editingTask}
+          onSave={saveEditedTask}
+          onClose={() => setEditingTaskId(null)}
+        />
+      )}
     </main>
   );
 }
